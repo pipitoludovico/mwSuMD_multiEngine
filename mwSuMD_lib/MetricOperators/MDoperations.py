@@ -127,8 +127,14 @@ class MDoperator:
             failCount = 0
             for vals in values:
                 if vals is not None:
-                    x = np.array(vals)
-                    x_norm = (x - np.min(x)) / (np.max(x) - np.min(x))
+                    x = np.array(vals, dtype=float)
+                    # one value (e.g. right after a live NumberCV change reset the list) says nothing yet
+                    if x.size < 2:
+                        continue
+                    span = np.max(x) - np.min(x)
+                    # a CV that did not move at all (e.g. CONTACTS stuck at 0) is the most stuck case:
+                    # without this guard 0/0 gives nan and nan < Tolerance is always False
+                    x_norm = (x - np.min(x)) / span if span > 0 else np.zeros_like(x)
                     if np.std(x_norm) < self.par['Tolerance']:
                         failCount += 1
             if failCount == self.par['NumberCV']:
