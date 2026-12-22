@@ -121,10 +121,11 @@ class MetricsParser(mwInputParser):
                 for walker, results in scores.items():
                     last_metric_dict[walker] = {}
                     for metric_idx, (metric_name, calculatedMetrics_) in enumerate(scores[walker].items()):
+                        # index 0 is Metric_1 and is scored below against average_last_values_metric1
                         if metric_idx % 2 == 0:
-                            all_metric_new_2.append(calculatedMetrics_['allMetricValues'])
-                        else:
                             all_metric_new_1.append(calculatedMetrics_['allMetricValues'])
+                        else:
+                            all_metric_new_2.append(calculatedMetrics_['allMetricValues'])
                         last_metric_dict[walker][metric_name] = calculatedMetrics_['lastValue']
                 average_last_values_metric1 = (np.average(all_metric_new_1))
                 average_last_values_metric2 = (np.average(all_metric_new_2))
