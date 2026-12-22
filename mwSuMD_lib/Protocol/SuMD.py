@@ -29,6 +29,7 @@ class suMD1(mwInputParser):
         self.bestWalker = None
         self.fails = 0
         self.condition = None
+        self.lastNumberCV = None
         self.cycle = len([traj for traj in os.listdir('./trajectories') if traj.endswith('.xtc')])
         if self.cycle == 0:
             Logger.LogToFile('ad', '',
@@ -45,68 +46,37 @@ class suMD1(mwInputParser):
             print("Found existing ./tmp. Purging the folder for the first cycle.")
             shutil.rmtree('./tmp', ignore_errors=True)
 
-        if self.parameters['NumberCV'] == 1:
-            self.output_to_check = self.runProtocol()
-        if self.parameters['NumberCV'] == 2:
-            self.metric_1, self.metric_2 = self.runProtocol()
+        self.runProtocol()
 
-    def UpdateCondition(self, x=None) -> None:
+    def UpdateCondition(self) -> None:
+        """Compares the values of the cycle just run against the cutoffs. NumberCV can be edited live, so the
+        values (self.metric_1/self.metric_2) always come from the cycle that ran with the current NumberCV."""
+        def reached(value, idx):
+            if self.parameters[f'Transition_{idx}'] == 'positive':
+                return value > self.parameters[f'Cutoff_{idx}']
+            return value < self.parameters[f'Cutoff_{idx}']
+
         if self.parameters['NumberCV'] == 1:
-            if self.parameters[f'Transition_{x}'] == 'positive':
-                self.condition = self.output_to_check > self.parameters[f'Cutoff_{x}']
-            else:
-                self.condition = self.output_to_check < self.parameters[f'Cutoff_{x}']
-        if self.parameters['NumberCV'] == 2:
-            if self.parameters['Transition_1'] == 'positive' and self.parameters['Transition_2'] == 'positive':
-                self.condition = self.metric_1 > self.parameters['Cutoff_1'] and self.metric_2 > self.parameters[
-                    'Cutoff_2']
-            if self.parameters['Transition_1'] == 'positive' and self.parameters['Transition_2'] == 'negative':
-                self.condition = self.metric_1 > self.parameters['Cutoff_1'] and self.metric_2 < self.parameters[
-                    'Cutoff_2']
-            if self.parameters['Transition_1'] == 'negative' and self.parameters['Transition_2'] == 'positive':
-                self.condition = self.metric_1 < self.parameters['Cutoff_1'] and self.metric_2 > self.parameters[
-                    'Cutoff_2']
-            if self.parameters['Transition_1'] == 'negative' and self.parameters['Transition_2'] == 'negative':
-                self.condition = self.metric_1 < self.parameters['Cutoff_1'] and self.metric_2 < self.parameters[
-                    'Cutoff_2']
+            # a single CV can be given as Metric_2 alone: its cutoff and transition are then the _2 ones
+            x = 2 if self.parameters['Metric_2'] and not self.parameters['Metric_1'] else 1
+            self.condition = reached(self.metric_1, x)
+        else:
+            self.condition = reached(self.metric_1, 1) and reached(self.metric_2, 2)
 
     def run_mwSuMD(self):
-        x = 1
-        if self.parameters['NumberCV'] == 1:
+        # a loop, not recursion: every recovered error used to stack a frame that ran its own final relaxation
+        while not self.condition:
             try:
-                if self.parameters['Metric_1'] and not self.initialParameters['Metric_2']:
-                    x = 1
-                if self.initialParameters['Metric_2'] and not self.initialParameters['Metric_1']:
-                    x = 2
-                while not self.condition and self.parameters['NumberCV'] == 1:
-                    self.compareAndUpdateSettings()
-                    self.output_to_check = self.runProtocol()
-                    self.UpdateCondition(x)
+                self.compareAndUpdateSettings()
+                self.runProtocol()
+                self.UpdateCondition()
             except Exception as e:
                 print("Conditions changed: rerunning mwSuMD")
-
                 print(repr(e))
-                pars = mwInputParser()
-                self.parameters, self.selection_list, self.parameterFolderPath = pars.getSettings()
-                self.run_mwSuMD()
+                os.chdir(mwInputParser.folder)
+                self.selection_list.clear()
+                self.parameters, self.selection_list, self.parameterFolderPath = mwInputParser().getSettings()
 
-        if self.parameters['NumberCV'] == 2:
-            try:
-                while not self.condition and self.parameters['NumberCV'] == 2:
-                    self.compareAndUpdateSettings()
-                    self.metric_1, self.metric_2 = self.runProtocol()
-                    self.UpdateCondition()
-            except Exception as e:
-                print("Conditions changed: rerunning mwSuMD")
-                pars = mwInputParser()
-                working_tree = mwInputParser.folder
-                os.chdir(working_tree)
-                self.parameters, self.selection_list, self.parameterFolderPath = pars.getSettings()
-                print(repr(e))
-                self.run_mwSuMD()
-
-        if not self.condition:
-            self.run_mwSuMD()
         Logger.LogToFile('w', self.cycle,
                          "#" * 200 + "\nTHRESHOLD METRICS REACHED: FINAL RELAXATION PROTOCOL:\n" + "#" * 200)
         if not self.openMM:
@@ -117,6 +87,15 @@ class suMD1(mwInputParser):
     def runProtocol(self):
         mwInputParser().getRestartOutput()
         self.bestWalker, self.scores, self.output_to_check = self.ProtocolRunner.runStandardProtocol()
+
+        if self.parameters['NumberCV'] != self.lastNumberCV:
+            # the CV set changed live: values collected for the old set say nothing about the new one
+            if self.lastNumberCV is not None:
+                Logger.LogToFile('ad', self.cycle, f"NumberCV changed from {self.lastNumberCV} to "
+                                                   f"{self.parameters['NumberCV']}: stuck-check values reset.")
+            self.checkVals_1.clear()
+            self.checkVals_2.clear()
+            self.lastNumberCV = self.parameters['NumberCV']
 
         if self.initialParameters['NumberCV'] == 1:
             metrics = self.output_to_check
@@ -130,24 +109,27 @@ class suMD1(mwInputParser):
         if self.parameters['CheckEvery'] is not None:
             if self.cycle % int(self.initialParameters.get('CheckEvery')) == 0:
                 if self.parameters['NumberCV'] == 1:
-                    self.fails += self.checker.checkIfFailed(self.checkVals_1, self.fails)
+                    self.fails = self.checker.checkIfFailed(self.checkVals_1, None, self.fails)
                 else:
-                    self.fails += self.checker.checkIfFailed(self.checkVals_1, self.checkVals_2, self.fails)
+                    self.fails = self.checker.checkIfFailed(self.checkVals_1, self.checkVals_2, self.fails)
                 self.checkVals_1.clear()
                 self.checkVals_2.clear()
         else:
             if self.cycle % int(self.parameters['RelaxTime'] * 1000 / self.parameters['Timewindow']) == 0:
                 if self.parameters['NumberCV'] == 1:
-                    self.fails += self.checker.checkIfFailed(self.checkVals_1, self.fails)
+                    self.fails = self.checker.checkIfFailed(self.checkVals_1, None, self.fails)
                 else:
-                    self.fails += self.checker.checkIfFailed(self.checkVals_1, self.checkVals_2, self.fails)
+                    self.fails = self.checker.checkIfFailed(self.checkVals_1, self.checkVals_2, self.fails)
                 self.checkVals_1.clear()
                 self.checkVals_2.clear()
 
         if self.parameters['NumberCV'] == 1:
-            return float(self.output_to_check)
+            self.metric_1, self.metric_2 = float(self.output_to_check), None
+            return self.metric_1
         else:
-            return float(self.output_to_check[metrics[0]]), float(self.output_to_check[metrics[1]])
+            self.metric_1 = float(self.output_to_check[metrics[0]])
+            self.metric_2 = float(self.output_to_check[metrics[1]])
+            return self.metric_1, self.metric_2
 
     def compareAndUpdateSettings(self) -> None:
         parametersSnapshot = self.parameters.copy()
